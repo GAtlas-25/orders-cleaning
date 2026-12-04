@@ -16,6 +16,8 @@ st.set_page_config(
 # LOAD REFERENCE FILE
 # -----------------------------------------------------------
 LTL_QTY_PATH = "LTL_qty_updated_7.28.26.xlsx"
+KG_TO_LB = 2.20462
+LTL_WEIGHT_THRESHOLD_LBS = 250
 
 @st.cache_data
 def load_ltl_qty():
@@ -90,7 +92,8 @@ def process_order_export(files, ltl_qty_df):
     df_LTL = df_orders.copy()
 
     # Convert weight to pounds
-    df_LTL['Gross weight'] = df_LTL['Gross weight'] * 2.20462
+    df_LTL['Gross weight'] = df_LTL['Gross weight'] * KG_TO_LB
+    df_LTL['Missing_Gross_Weight'] = df_LTL['Gross weight'].isna()
 
     # Column to count lines per PO
     df_LTL['Lines_PO'] = 1
@@ -101,6 +104,7 @@ def process_order_export(files, ltl_qty_df):
         'Material',
         'Order Quantity',
         'Gross weight',
+        'Missing_Gross_Weight',
         'Tile_Case',
         'Case_Pallet',
         'Sales unit', # it is CV or ST based on material (it impacts calculation of Pallet_qty)
@@ -166,7 +170,7 @@ def process_order_export(files, ltl_qty_df):
     # flag Total = 0 -- means price is wrong and needs to be checked
     df_LTL_clean['Total_Zero'] = (df_LTL_clean['Total'] == 0)
 
-    # some orders come in in eaches (ST). That changes how the condition LTL vs Parcel is calculated. Create helper to normalize
+    # Normalize quantities for case-based MOQ and output calculations.
     df_LTL_clean['Order_Qty_Cases'] = np.where(
         (df_LTL_clean['Sales unit'] == 'ST') &
         (df_LTL_clean['Tile_Case'].fillna(0) > 0),
@@ -176,8 +180,11 @@ def process_order_export(files, ltl_qty_df):
         df_LTL_clean['Order Quantity']
     )
 
-    # flag always ltl (24x48 and D28)
-    df_LTL_clean['Always_LTL'] = (df_LTL_clean['LTL Qty'].isna() & ~df_LTL_clean['Material'].astype(str).str.startswith('5')) #exclude samples
+    # D28 and products without an LTL Qty are always LTL; exclude samples.
+    df_LTL_clean['Always_LTL'] = (
+        (df_LTL_clean['Dept'].eq('D28') | df_LTL_clean['LTL Qty'].isna()) &
+        ~df_LTL_clean['Material'].astype(str).str.startswith('5')
+    )
 
     # Grouping logic
     df_LTL_grouped = (
@@ -196,6 +203,7 @@ def process_order_export(files, ltl_qty_df):
             'D28_Below_MOQ': 'max',
             'Order_Qty_Cases': 'sum',
             'Always_LTL': 'max',
+            'Missing_Gross_Weight': 'max',
             **{
                 col: 'first'
                 for col in df_LTL_clean.columns
@@ -212,7 +220,8 @@ def process_order_export(files, ltl_qty_df):
                     'Storage_2509',
                     'D28_Below_MOQ',
                     'Order_Qty_Cases',
-                    'Always_LTL'
+                    'Always_LTL',
+                    'Missing_Gross_Weight'
                 ]
             }
         })
@@ -227,13 +236,44 @@ def process_order_export(files, ltl_qty_df):
     # Build initial FINAL and REVIEW tables
     # -------------------------------------------------------
 
+    is_sample = (
+        (df_LTL_grouped['Status'] == 'Found - Sample') |
+        df_LTL_grouped['Material'].astype(str).str.startswith('5')
+    )
+    weight_at_or_above_threshold = (
+        (df_LTL_grouped['Gross weight'] >= LTL_WEIGHT_THRESHOLD_LBS) |
+        np.isclose(
+            df_LTL_grouped['Gross weight'],
+            LTL_WEIGHT_THRESHOLD_LBS,
+            rtol=0,
+            atol=1e-9
+        )
+    )
+    weight_below_threshold = (
+        (df_LTL_grouped['Gross weight'] < LTL_WEIGHT_THRESHOLD_LBS) &
+        (~np.isclose(
+            df_LTL_grouped['Gross weight'],
+            LTL_WEIGHT_THRESHOLD_LBS,
+            rtol=0,
+            atol=1e-9
+        ))
+    )
+    is_ltl_by_weight = (
+        weight_at_or_above_threshold &
+        (~df_LTL_grouped['Missing_Gross_Weight']) &
+        (~is_sample)
+    )
+    is_ltl_review = is_ltl_by_weight | (
+        df_LTL_grouped['Always_LTL'] &
+        (df_LTL_grouped['Status'] != 'Found - Sample')
+    )
+
     # LTL final candidates
     df_LTL_final = df_LTL_grouped[
         (
             (df_LTL_grouped['Always_LTL']) & 
             (df_LTL_grouped['Status'] == 'Found')) |
-        (df_LTL_grouped['Order_Qty_Cases'] >= df_LTL_grouped['LTL Qty']
-        )
+        is_ltl_by_weight
     ].copy()
 
     # LTL review
@@ -241,57 +281,43 @@ def process_order_export(files, ltl_qty_df):
         (
             (
                 df_LTL_grouped['Missing_PO'] &
-                (
-                    (df_LTL_grouped['Order_Qty_Cases'] >= df_LTL_grouped['LTL Qty']) |
-                    (df_LTL_grouped['Always_LTL'] & (df_LTL_grouped['Status'] != 'Found - Sample'))
-                )
+                is_ltl_review
             )
             |
             (
                 df_LTL_grouped['Missing_Batch'] &
-                (
-                    (df_LTL_grouped['Order_Qty_Cases'] >= df_LTL_grouped['LTL Qty']) |
-                    (df_LTL_grouped['Always_LTL'] & (df_LTL_grouped['Status'] != 'Found - Sample'))
-                )
+                is_ltl_review
             )
             |
             (
                 df_LTL_grouped['Storage_2509'] &
-                (
-                    (df_LTL_grouped['Order_Qty_Cases'] >= df_LTL_grouped['LTL Qty']) |
-                    (df_LTL_grouped['Always_LTL'] & (df_LTL_grouped['Status'] != 'Found - Sample'))
-                )
+                is_ltl_review
             )
             | 
             (
                 (df_LTL_grouped['Purchase order no.'].astype(str).str.contains('_', na=False)) &
-                (
-                    (df_LTL_grouped['Order_Qty_Cases'] >= df_LTL_grouped['LTL Qty']) |
-                    (df_LTL_grouped['Always_LTL'] & (df_LTL_grouped['Status'] != 'Found - Sample'))
-                )
+                is_ltl_review
             )
             | (df_LTL_grouped['D28_Below_MOQ'])
             | (df_LTL_grouped['Total_Zero'])
+            | df_LTL_grouped['Missing_Gross_Weight']
         )
     ].copy()
 
     # Parcel final candidates
     df_parcel_final = df_LTL_grouped[
         (
-            (df_LTL_grouped['Order_Qty_Cases'] < df_LTL_grouped['LTL Qty']) &
+            weight_below_threshold &
+            (~df_LTL_grouped['Missing_Gross_Weight']) &
             (~df_LTL_grouped['Always_LTL']) &
             (df_LTL_grouped['D28_Below_MOQ'] == False) # Exclude
         ) |
-        (df_LTL_grouped['Material'].astype(str).str.startswith('5'))
+        is_sample
     ].copy()
 
-    # Helpre condition for Parcel and Samples
-    is_sample = (
-        (df_LTL_grouped['Status'] == 'Found - Sample') | (df_LTL_grouped['Material'].astype(str).str.startswith('5'))
-    )
-    
     is_parcel = (
-        (df_LTL_grouped['Order_Qty_Cases'] < df_LTL_grouped['LTL Qty']) &
+        weight_below_threshold &
+        (~df_LTL_grouped['Missing_Gross_Weight']) &
         (~df_LTL_grouped['Always_LTL'])
     ) | is_sample
 
@@ -321,6 +347,7 @@ def process_order_export(files, ltl_qty_df):
                 is_parcel
             )
             | (df_LTL_grouped['Total_Zero'] & is_parcel)
+            | df_LTL_grouped['Missing_Gross_Weight']
         )
     ].copy()
 
@@ -336,14 +363,15 @@ def process_order_export(files, ltl_qty_df):
     df_parcel_final = df_parcel_final[~df_parcel_final['row_key'].isin(df_parcel_errors['row_key'])].copy()
 
     # Final cleaning for output
-    df_LTL_final = df_LTL_final.drop(columns=['LTL Qty', 'Batch', 'Missing_PO', 'Missing_Batch', 'Storage_2509', 'row_key'])
-    df_parcel_final = df_parcel_final.drop(columns=['LTL Qty', 'Case_Pallet', 'Batch', 'Missing_PO', 'Missing_Batch', 'Storage_2509', 'Always_LTL', 'row_key'])
+    df_LTL_final = df_LTL_final.drop(columns=['LTL Qty', 'Batch', 'Missing_PO', 'Missing_Batch', 'Missing_Gross_Weight', 'Storage_2509', 'row_key'])
+    df_parcel_final = df_parcel_final.drop(columns=['LTL Qty', 'Case_Pallet', 'Batch', 'Missing_PO', 'Missing_Batch', 'Missing_Gross_Weight', 'Storage_2509', 'Always_LTL', 'row_key'])
 
     # -------------------------------------------------------
     # Add human-readable review reason
     # -------------------------------------------------------
     df_LTL_errors['Review_Reason'] = np.select(
         [
+            df_LTL_errors['Missing_Gross_Weight'],
             df_LTL_errors['Storage_2509'],
             df_LTL_errors['D28_Below_MOQ'],
             df_LTL_errors['Missing_PO'],
@@ -352,6 +380,7 @@ def process_order_export(files, ltl_qty_df):
             df_LTL_errors['Purchase order no.'].astype(str).str.contains('_', na=False)
         ],
         [
+            'Missing Gross Weight',
             'Cancel Order - Wrong Shipping method requested', #order came in as Storage Location 2509 (parcel) but should be a LTL
             'D28 below MOQ',
             'Missing PO',
@@ -364,6 +393,7 @@ def process_order_export(files, ltl_qty_df):
 
     df_parcel_errors['Review_Reason'] = np.select(
         [
+            df_parcel_errors['Missing_Gross_Weight'],
             ~df_parcel_errors['Storage_2509'],
             df_parcel_errors['Missing_PO'],
             df_parcel_errors['Missing_Batch'],
@@ -371,6 +401,7 @@ def process_order_export(files, ltl_qty_df):
             df_parcel_errors['Purchase order no.'].astype(str).str.contains('_', na=False)
         ],
         [
+            'Missing Gross Weight',
             'Change Batch to THD if available',
             'Missing PO',
             'Missing Batch',
@@ -382,9 +413,9 @@ def process_order_export(files, ltl_qty_df):
 
     # Keep flags in review tables so CS can understand why rows need review -- checklist with columns review reasons removed, since there is the 1 column with all Review_reason
     df_LTL_errors = df_LTL_errors.drop(columns=['LTL Qty', 'Batch', 'row_key','Status',
-                                                'Missing_PO','Missing_Batch','Storage_2509','D28_Below_MOQ','Always_LTL','Total_Zero', 'Total'], errors='ignore')
+                                                'Missing_PO','Missing_Batch','Missing_Gross_Weight','Storage_2509','D28_Below_MOQ','Always_LTL','Total_Zero', 'Total'], errors='ignore')
     df_parcel_errors = df_parcel_errors.drop(columns=['LTL Qty', 'Case_Pallet', 'Batch', 'row_key', 
-                                                      'Missing_PO','Missing_Batch','Storage_2509','D28_Below_MOQ','Always_LTL', 'Total_Zero', 'Total'], errors='ignore')
+                                                      'Missing_PO','Missing_Batch','Missing_Gross_Weight','Storage_2509','D28_Below_MOQ','Always_LTL', 'Total_Zero', 'Total'], errors='ignore')
 
     # rename status column
     df_parcel_final = df_parcel_final.rename(columns={'Status': 'Material Status'})
@@ -436,6 +467,9 @@ def process_order_export(files, ltl_qty_df):
     df_LTL_errors = df_LTL_errors.reset_index(drop=True)
     df_parcel_final = df_parcel_final.reset_index(drop=True)
     df_parcel_errors = df_parcel_errors.reset_index(drop=True)
+
+    for output_df in (df_LTL_final, df_LTL_errors, df_parcel_final, df_parcel_errors):
+        output_df['Gross weight'] = output_df['Gross weight'].round().astype('Int64')
 
     return df_LTL_final, df_LTL_errors, df_parcel_final, df_parcel_errors
 
@@ -652,6 +686,7 @@ with st.expander("How this tool works"):
     st.markdown("""
     **Step 1**
     - Upload one or more SAP Order Export files
+    - Orders at or above 250 lb gross weight ship LTL; lighter orders ship Parcel. Different origins are evaluated as separate shipments.
     - Select one workflow:
       - **LTL**
       - **Parcel**
